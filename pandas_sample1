@@ -1,0 +1,95 @@
+import pandas as pd
+from sqlalchemy import create_engine, text
+import time
+from watchdog.observers import Observer
+from watchdog.events import FileSystemEventHandler
+
+# -------------------------------
+# 1. Function: Sync CSV -> MySQL
+# -------------------------------
+def sync_csv_to_mysql(csv_path, table_name, engine):
+    df = pd.read_csv(csv_path)
+    print(f"📂 Loaded {len(df)} rows from CSV")
+
+     # Fix NaN → None (important!)
+    df = df.where(pd.notnull(df), None)
+    
+    # Create table if it does not exist (schema = CSV columns)
+    created = False
+    try:
+        df.head(0).to_sql(table_name, con=engine, if_exists="fail", index=False)
+        created = True
+        print(f"🆕 Table '{table_name}' created automatically.")
+    except Exception:
+        # Table already exists
+        pass
+
+    # If table newly created, set first column as PRIMARY KEY
+    if created:
+        first_col = df.columns[0]  # assume first column is unique ID
+        with engine.begin() as conn:
+            try:
+                conn.execute(text(f"ALTER TABLE {table_name} ADD PRIMARY KEY ({first_col})"))
+                print(f"🔑 Set '{first_col}' as PRIMARY KEY")
+            except Exception as e:
+                print(f"⚠️ Could not set PRIMARY KEY: {e}")
+
+    # Build UPSERT query
+    cols = ", ".join(df.columns)
+    placeholders = ", ".join([f":{col}" for col in df.columns])
+    updates = ", ".join([f"{col}=VALUES({col})" for col in df.columns if col != df.columns[0]])
+
+    insert_query = text(f"""
+        INSERT INTO {table_name} ({cols})
+        VALUES ({placeholders})
+        ON DUPLICATE KEY UPDATE {updates}
+    """)
+
+    records = df.to_dict(orient="records")
+
+    with engine.begin() as conn:
+        conn.execute(insert_query, records)
+
+    print(f"✅ Synced {len(records)} records to MySQL (new inserted, existing updated).")
+
+# -------------------------------
+# 2. Watchdog Handler
+# -------------------------------
+class CSVHandler(FileSystemEventHandler):
+    def __init__(self, csv_path, table_name, engine):
+        self.csv_path = csv_path
+        self.table_name = table_name
+        self.engine = engine
+
+    def on_modified(self, event):
+        if event.src_path.endswith(self.csv_path):
+            print("\n🔄 CSV file changed, syncing...")
+            sync_csv_to_mysql(self.csv_path, self.table_name, self.engine)
+
+# -------------------------------
+# 3. MySQL Config + Start Watching
+# -------------------------------
+csv_path = "MBA.csv"    # 🔹 change to your CSV file name
+table_name = "students_new5"       # 🔹 change to your MySQL table name
+
+# MySQL connection via SQLAlchemy
+engine = create_engine("mysql+pymysql://root:root@localhost:3306/python_17oct")
+
+# First sync (creates table if not exists + insert/update)
+sync_csv_to_mysql(csv_path, table_name, engine)
+
+# Start watchdog observer
+event_handler = CSVHandler(csv_path, table_name, engine)
+observer = Observer()
+observer.schedule(event_handler, ".", recursive=False)
+observer.start()
+
+print("👀 Watching for CSV changes... (Stop Kernel/Interrupt to exit)")
+
+# Keep running
+try:
+    while True:
+        time.sleep(1)
+except KeyboardInterrupt:
+    observer.stop()
+observer.join()
